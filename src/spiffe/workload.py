@@ -11,6 +11,15 @@ import json
 STAGES = ("new", "parsed", "attested", "verified", "authorized", "issued")
 _SELECTOR_TYPES = ("k8s", "unix", "docker")
 _IDENTITY_FIELDS = ("identity", "selectors", "claims", "decision", "token")
+_STAGE_FIELD = {
+    "parsed": "identity",
+    "attested": "selectors",
+    "verified": "claims",
+    "authorized": "decision",
+    "issued": "token",
+}
+_SPIFFE_PREFIX = "spiffe://"
+_MAX_IDENTITY_LENGTH = 2048
 
 
 def _valid_segment(segment: str) -> bool:
@@ -29,6 +38,7 @@ def canonical_domain(domain):
     text = domain.strip()
     if text.endswith("."):
         text = text[:-1]
+    text = text.lower()
     if not text or len(text) > 253:
         return None
     for block in text.split("."):
@@ -49,15 +59,14 @@ def parse_spiffe_id(text):
     if not isinstance(text, str):
         return None
     text = text.strip()
-    if not text.startswith("spiffe://") or len(text) > 2048:
+    if not text.startswith(_SPIFFE_PREFIX) or len(text) > _MAX_IDENTITY_LENGTH:
         return None
-    rest = text[len("spiffe://"):]
+    rest = text[len(_SPIFFE_PREFIX):]
     if not rest or any(mark in rest for mark in ("?", "#", "@")):
         return None
     parts = rest.split("/")
-    domain = parts[0]
-    canonical = domain
-    if canonical is None:
+    domain = canonical_domain(parts[0])
+    if domain is None:
         return None
     suffix = rest[len(parts[0]):]
     if suffix == "":
@@ -67,21 +76,16 @@ def parse_spiffe_id(text):
             return None
         segments = suffix[1:].split("/")
         for segment in segments:
-            if not segment or not _valid_segment(segment):
+            if segment in ("", ".", "..") or not _valid_segment(segment):
                 return None
         path = suffix
-    return {"trust_domain": canonical, "path": path}
+    return {"trust_domain": domain, "path": path}
 
 
 def _selector(text):
-    if not isinstance(text, str):
-        return None
-    text = text.strip()
-    if ":" not in text:
+    if not isinstance(text, str) or ":" not in text:
         return None
     kind, _, value = text.partition(":")
-    kind = kind.strip().lower()
-    value = value.strip()
     if kind not in _SELECTOR_TYPES or not value:
         return None
     return kind, value
@@ -97,7 +101,6 @@ def selector_match(selectors, workload):
         if parsed is None:
             return False
         pairs.append(parsed)
-    available = set(pairs)
     for item in selectors:
         parsed = _selector(item)
         if parsed is None:
@@ -105,10 +108,13 @@ def selector_match(selectors, workload):
         kind, value = parsed
         if value.endswith("*"):
             prefix = value[:-1]
-            if not any(candidate.startswith(prefix) for _, candidate in pairs):
+            if not any(
+                candidate_kind == kind and candidate_value.startswith(prefix)
+                for candidate_kind, candidate_value in pairs
+            ):
                 return False
             continue
-        if (kind, value.lower()) not in {(k, v.lower()) for k, v in pairs}:
+        if (kind, value) not in pairs:
             return False
     return True
 
@@ -153,10 +159,11 @@ def verify_svid(token, bundle, now, expected_domain, audience="mesh"):
     domain = canonical_domain(expected_domain)
     if domain is None:
         return None
-    sub = claims.get("sub")
-    iss = claims.get("iss")
-    identity = parse_spiffe_id(sub)
-    if identity is None:
+    sub_identity = parse_spiffe_id(claims.get("sub"))
+    if sub_identity is None or sub_identity["trust_domain"] != domain:
+        return None
+    iss_identity = parse_spiffe_id(claims.get("iss"))
+    if iss_identity is None or iss_identity["trust_domain"] != domain:
         return None
     aud = claims.get("aud")
     if not isinstance(aud, list) or audience not in aud:
@@ -167,7 +174,7 @@ def verify_svid(token, bundle, now, expected_domain, audience="mesh"):
         return None
     if iat > now:
         return None
-    if now > exp:
+    if now >= exp:
         return None
     if not claims.get("jti"):
         return None
@@ -186,19 +193,26 @@ def authorize(policy, identity, selectors):
         rules = []
     if not isinstance(rules, list):
         return invalid
-    domain = identity.get("trust_domain")
-    ordered = sorted(
-        (rule for rule in rules if isinstance(rule, dict)),
-        key=lambda rule: rule.get("priority", 0),
-    )
-    for rule in ordered:
-        if not isinstance(rule.get("priority", 0), int) or isinstance(rule.get("priority", 0), bool):
+    domain = canonical_domain(identity.get("trust_domain"))
+    candidates = []
+    for rule in rules:
+        if not isinstance(rule, dict):
             continue
+        priority = rule.get("priority", 0)
+        if not isinstance(priority, int) or isinstance(priority, bool):
+            continue
+        candidates.append(rule)
+    ordered = sorted(candidates, key=lambda rule: rule.get("priority", 0))
+    for rule in ordered:
         domains = rule.get("trust_domains") or []
         if not isinstance(domains, list):
             continue
         if domains:
-            folded = [canonical_domain(item) for item in domains]
+            folded = [
+                folded_domain
+                for folded_domain in (canonical_domain(item) for item in domains)
+                if folded_domain is not None
+            ]
             if domain not in folded:
                 continue
         required = rule.get("selectors") or []
@@ -211,7 +225,7 @@ def authorize(policy, identity, selectors):
             return {"allowed": False, "reason": "invalid action", "rule": rule.get("name")}
         reason = rule.get("reason") or rule.get("name") or action
         return {"allowed": action == "allow", "reason": reason, "rule": rule.get("name")}
-    return {"allowed": True, "reason": "no matching rule", "rule": None}
+    return {"allowed": False, "reason": "no matching rule", "rule": None}
 
 
 def new_issuance():
@@ -240,12 +254,15 @@ def _checkpoint(ctx):
 
 
 def advance(ctx, stage, payload=None):
-    """Move the flow exactly one stage forward, rejecting repeats and rewinds."""
+    """Move the flow exactly one stage forward, rejecting repeats and skips."""
     if not isinstance(ctx, dict) or stage not in STAGES:
         return False
-    current = STAGES.index(ctx.get("stage", "new"))
-    if STAGES.index(stage) < current:
-        ctx["audit"].append("out-of-order:" + stage)
+    current_stage = ctx.get("stage")
+    if current_stage not in STAGES:
+        return False
+    current = STAGES.index(current_stage)
+    target = STAGES.index(stage)
+    if target != current + 1:
         return False
     if stage == "parsed":
         if not isinstance(payload, dict) or "trust_domain" not in payload:
@@ -279,10 +296,27 @@ def advance(ctx, stage, payload=None):
 
 
 def abort(ctx, reason="abort"):
-    """Undo the last stage by restoring its checkpoint."""
+    """Undo the last stage by restoring its checkpoint and clearing its output."""
     if not isinstance(ctx, dict):
         return None
-    ctx["stage"] = "parsed"
+    stage = ctx.get("stage")
+    if stage not in STAGES or stage == "new":
+        return ctx
+    snapshot = ctx.get("checkpoint")
+    previous = STAGES[STAGES.index(stage) - 1]
+    if not isinstance(snapshot, dict) or snapshot.get("stage") != previous:
+        return ctx
+    ctx["stage"] = snapshot["stage"]
+    for field in _IDENTITY_FIELDS:
+        ctx[field] = copy.deepcopy(snapshot.get(field))
+    # The cleared product belongs to the stage that was just undone. Derive
+    # the next checkpoint from the restored snapshot so another abort rolls
+    # back to the next-nearest checkpoint instead of getting stuck here.
+    rollback = copy.deepcopy(snapshot)
+    if previous != "new":
+        rollback["stage"] = STAGES[STAGES.index(previous) - 1]
+        rollback[_STAGE_FIELD[previous]] = None
+    ctx["checkpoint"] = rollback
     ctx["audit"].append("abort:" + str(reason))
     return ctx
 
