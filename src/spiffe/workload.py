@@ -14,7 +14,7 @@ _IDENTITY_FIELDS = ("identity", "selectors", "claims", "decision", "token")
 
 
 def _valid_segment(segment: str) -> bool:
-    if not 1 <= len(segment) <= 255:
+    if not segment:
         return False
     for ch in segment:
         if not (ch.isascii() and (ch.isalnum() or ch in "-._")):
@@ -29,6 +29,7 @@ def canonical_domain(domain):
     text = domain.strip()
     if text.endswith("."):
         text = text[:-1]
+    text = text.lower()
     if not text or len(text) > 253:
         return None
     for block in text.split("."):
@@ -55,8 +56,7 @@ def parse_spiffe_id(text):
     if not rest or any(mark in rest for mark in ("?", "#", "@")):
         return None
     parts = rest.split("/")
-    domain = parts[0]
-    canonical = domain
+    canonical = canonical_domain(parts[0])
     if canonical is None:
         return None
     suffix = rest[len(parts[0]):]
@@ -67,7 +67,7 @@ def parse_spiffe_id(text):
             return None
         segments = suffix[1:].split("/")
         for segment in segments:
-            if not segment or not _valid_segment(segment):
+            if not segment or segment in (".", "..") or not _valid_segment(segment):
                 return None
         path = suffix
     return {"trust_domain": canonical, "path": path}
@@ -80,7 +80,7 @@ def _selector(text):
     if ":" not in text:
         return None
     kind, _, value = text.partition(":")
-    kind = kind.strip().lower()
+    kind = kind.strip()
     value = value.strip()
     if kind not in _SELECTOR_TYPES or not value:
         return None
@@ -105,10 +105,10 @@ def selector_match(selectors, workload):
         kind, value = parsed
         if value.endswith("*"):
             prefix = value[:-1]
-            if not any(candidate.startswith(prefix) for _, candidate in pairs):
+            if not any(k == kind and candidate.startswith(prefix) for k, candidate in pairs):
                 return False
             continue
-        if (kind, value.lower()) not in {(k, v.lower()) for k, v in pairs}:
+        if (kind, value) not in available:
             return False
     return True
 
@@ -156,7 +156,10 @@ def verify_svid(token, bundle, now, expected_domain, audience="mesh"):
     sub = claims.get("sub")
     iss = claims.get("iss")
     identity = parse_spiffe_id(sub)
-    if identity is None:
+    if identity is None or identity["trust_domain"] != domain:
+        return None
+    issuer = parse_spiffe_id(iss)
+    if issuer is None or issuer["trust_domain"] != domain:
         return None
     aud = claims.get("aud")
     if not isinstance(aud, list) or audience not in aud:
@@ -167,7 +170,7 @@ def verify_svid(token, bundle, now, expected_domain, audience="mesh"):
         return None
     if iat > now:
         return None
-    if now > exp:
+    if now >= exp:
         return None
     if not claims.get("jti"):
         return None
@@ -187,13 +190,16 @@ def authorize(policy, identity, selectors):
     if not isinstance(rules, list):
         return invalid
     domain = identity.get("trust_domain")
-    ordered = sorted(
-        (rule for rule in rules if isinstance(rule, dict)),
-        key=lambda rule: rule.get("priority", 0),
-    )
-    for rule in ordered:
-        if not isinstance(rule.get("priority", 0), int) or isinstance(rule.get("priority", 0), bool):
+    candidates = []
+    for rule in rules:
+        if not isinstance(rule, dict):
             continue
+        priority = rule.get("priority", 0)
+        if not isinstance(priority, int) or isinstance(priority, bool):
+            continue
+        candidates.append(rule)
+    ordered = sorted(candidates, key=lambda rule: rule.get("priority", 0))
+    for rule in ordered:
         domains = rule.get("trust_domains") or []
         if not isinstance(domains, list):
             continue
@@ -211,7 +217,7 @@ def authorize(policy, identity, selectors):
             return {"allowed": False, "reason": "invalid action", "rule": rule.get("name")}
         reason = rule.get("reason") or rule.get("name") or action
         return {"allowed": action == "allow", "reason": reason, "rule": rule.get("name")}
-    return {"allowed": True, "reason": "no matching rule", "rule": None}
+    return {"allowed": False, "reason": "no matching rule", "rule": None}
 
 
 def new_issuance():
@@ -243,9 +249,11 @@ def advance(ctx, stage, payload=None):
     """Move the flow exactly one stage forward, rejecting repeats and rewinds."""
     if not isinstance(ctx, dict) or stage not in STAGES:
         return False
-    current = STAGES.index(ctx.get("stage", "new"))
-    if STAGES.index(stage) < current:
-        ctx["audit"].append("out-of-order:" + stage)
+    current_stage = ctx.get("stage")
+    if current_stage not in STAGES:
+        return False
+    current = STAGES.index(current_stage)
+    if STAGES.index(stage) != current + 1:
         return False
     if stage == "parsed":
         if not isinstance(payload, dict) or "trust_domain" not in payload:
@@ -282,7 +290,11 @@ def abort(ctx, reason="abort"):
     """Undo the last stage by restoring its checkpoint."""
     if not isinstance(ctx, dict):
         return None
-    ctx["stage"] = "parsed"
+    checkpoint = ctx.get("checkpoint")
+    if isinstance(checkpoint, dict) and checkpoint:
+        for field in ("stage",) + _IDENTITY_FIELDS:
+            if field in checkpoint:
+                ctx[field] = copy.deepcopy(checkpoint[field])
     ctx["audit"].append("abort:" + str(reason))
     return ctx
 
